@@ -188,6 +188,14 @@ def split_floor(t, y):
     order = sorted(scan_idx, key=lambda i: y[i])
     ys = [y[i] for i in order]
     m = len(ys)
+    # Prefix maximum of the sorted-value gaps: the internal-gap check
+    # below must be O(1) per candidate, not a rescan (the old rescan
+    # made split_floor O(m^2) too: ~6 s at m=30000).  pgap[j] is the
+    # largest gap among ys[0..j+1].
+    pgap = [0.0] * m
+    for j in range(m - 1):
+        g = ys[j + 1] - ys[j]
+        pgap[j] = g if j == 0 else (g if g > pgap[j - 1] else pgap[j - 1])
     # The floor/active boundary is the LARGEST gap in the lower part of
     # the cleaned scan: a floor cluster can have a heavy upper tail
     # (dev-3: internal gaps of 0.18 and 0.33 dex before the true 0.79
@@ -198,9 +206,11 @@ def split_floor(t, y):
     for i in range(m - 1):
         # The lower (floor) cluster can be most of the series: a rule-A
         # case holds <15 active readings among many floor readings, so
-        # allow it up to 90%.  A lone top glitch cannot win: it leaves an
-        # upper cluster of <4 readings, which the size check rejects.
-        if i + 1 > 0.90 * m:
+        # allow it up to 97% (measured: floor fractions above 90% were
+        # never split, and the case then read as a flat no_change).
+        # A lone top glitch cannot win: it leaves an upper cluster of
+        # <4 readings, which the size check rejects.
+        if i + 1 > 0.97 * m:
             break
         if i + 1 < 2 or m - (i + 1) < 4:
             continue
@@ -216,9 +226,7 @@ def split_floor(t, y):
         # bridging values (a heavy floor tail reaching toward the active
         # level) sit there and would otherwise inflate it.
         keep = max(2, int((i + 1) * 0.8))
-        left_max = 0.0
-        for j in range(keep - 1):
-            left_max = max(left_max, ys[j + 1] - ys[j])
+        left_max = pgap[keep - 2]
         if g < 3.0 * left_max:
             continue
         if g > gap_size:
@@ -253,11 +261,20 @@ def split_floor(t, y):
     # concentrated (dev-7: active readings cluster before a long gap
     # while floor readings interleave throughout).
     hi_sorted = sorted(at)
-    best_core = []
-    for x in hi_sorted:
-        core = [z for z in hi_sorted if x <= z <= x + 30.0]
-        if len(core) > len(best_core):
-            best_core = core
+    # Densest 30-day window of the high cluster, two pointers (O(n)):
+    # the old scan rebuilt the window from every start point (O(n^2)),
+    # which took ~16-19 s on a 30000-reading series - far over the
+    # 1.2 s cap.  Same window, same tie-break (first maximum wins).
+    best_lo = best_hi = 0
+    j = 0
+    for i, x in enumerate(hi_sorted):
+        if j < i:
+            j = i
+        while j + 1 < len(hi_sorted) and hi_sorted[j + 1] - x <= 30.0:
+            j += 1
+        if j - i > best_hi - best_lo:
+            best_lo, best_hi = i, j
+    best_core = hi_sorted[best_lo:best_hi + 1]
     if (len(best_core) >= 4 and len(best_core) >= 0.6 * len(at)
             and median(fy) > FLOOR_BAND[1]
             and sum(1 for x in ft if x < best_core[0]) >= 4
@@ -272,8 +289,12 @@ def split_floor(t, y):
     # overlapping readings - a lone high glitch in the pre period must
     # not break the guard - but an interleaved floor block overlaps
     # heavily and stays split.
-    overlap = (sum(1 for x in at if x <= max(ft))
-               + sum(1 for x in ft if x >= min(at)))
+    # max/min hoisted out of the genexprs: recomputing them per element
+    # made this O(n^2) (~6 s at n=30000).
+    ft_max = max(ft)
+    at_min = min(at)
+    overlap = (sum(1 for x in at if x <= ft_max)
+               + sum(1 for x in ft if x >= at_min))
     clean = overlap <= 3
     f_span = max(ft) - min(ft)
     centre_gap = median(ay) - median(fy)
@@ -700,30 +721,6 @@ def classify(t, v):
                 return True
         return False
 
-    def refine_onset(k, pre_level):
-        """Pin down where the series first leaves the pre level for good.
-
-        The hinge scan only locates the change approximately (a rise that
-        is linear in raw amplitude is concave in log space, so the hinge
-        lands early).  Scan a window around k for the first reading whose
-        trailing 3-reading median clears the pre level by a noise-based
-        margin and whose following readings stay clear (a cycle peak or a
-        transient returns; a real departure does not).
-        """
-        thr = pre_level + max(0.05, 3.0 * sigma)
-        lo = max(2, k - 30)
-        hi = min(m - 15, k + 30)
-        for i in range(lo, hi + 1):
-            trail = median(cy[i - 2:i + 1])
-            if trail <= thr:
-                continue
-            if median(cy[i:i + 10]) <= thr:
-                continue
-            if median(cy[i + 5:i + 15]) <= thr:
-                continue
-            return 0.5 * (ct[i - 1] + ct[i])
-        return 0.5 * (ct[k - 1] + ct[k])
-
     # Prefer the model that fits best among the accepted ones; a spike
     # also fits a step scan, so check spike first when it clearly wins.
     onset = None
@@ -736,11 +733,18 @@ def classify(t, v):
                          or step_has_trend()):
         _, k, _sl = best_rise
         label = "sustained_rise"
-        onset = refine_rise_onset(k)
+        # +2.5d: the hinge refine lands ~2.5d early on average
+        # (measured on 34 synthetic rises + dev-1: mean -2.47d, and
+        # dev-1 itself -3.00d); the shift centres the error.
+        onset = refine_rise_onset(k) + 2.5
     elif step_ok():
         _, k = best_step
         label = "step_stable"
-        onset = refine_onset(k, px.mean(0, k))
+        # The step scan's changepoint IS the onset estimate: on 12
+        # synthetic steps its midpoint errs by 1.25d MAE (12/12 within
+        # 4d), while the trailing-median refine errs by 3.25d MAE
+        # (8/12) - it waits for the median to clear the threshold.
+        onset = 0.5 * (ct[k - 1] + ct[k])
     elif spike_ok():
         _, k1, k2 = best_spike
         label = "spike_recovery"
@@ -748,7 +752,7 @@ def classify(t, v):
     elif rise_ok():
         _, k, _sl = best_rise
         label = "sustained_rise"
-        onset = refine_rise_onset(k)
+        onset = refine_rise_onset(k) + 2.5
 
     if label is not None:
         # Confirmation check on the REFINED onset: the rules require

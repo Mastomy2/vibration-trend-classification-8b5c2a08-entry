@@ -31,10 +31,13 @@ additive:
   models, clear a noise-based significance bar, and leave ≥7 readings
   spanning ≥14 days after the refined onset. A step whose segments trend
   is re-read as a rise.
-- **Onset** — steps use the first reading whose trailing median clears the
-  pre level for good; rises fit raw-linear and log-linear hinges in a
-  local window and pick by the post-segment curvature (raw-linear rises
-  are concave in log); spikes use the first reading halfway to the run
+- **Onset** — steps use the step scan's changepoint itself (the
+  trailing-median refine waited for the median to clear the threshold
+  and landed late); rises fit raw-linear and log-linear hinges in a
+  local window, pick by the post-segment curvature (raw-linear rises
+  are concave in log), and shift +2.5 days, because the hinge refine
+  lands ~2.5 days early on average (measured on synthetic rises and
+  the dev-1 example); spikes use the first reading halfway to the run
   level. Isolated sensor glitches are flagged by a neighbour-median test
   and excluded from fitting only — they still count for rules A/B.
 - **Temporary effects** — inactive gaps, restart transients, recurring
@@ -52,8 +55,10 @@ additive:
 {"label": "step_stable", "onset_time": 74.088}
 ```
 
-No third-party dependencies; runs in ~45 ms per dev case and ~0.43 s on a
-30,000-reading series (1.2 s cap).
+No third-party dependencies; runs in ~45 ms per dev case and ~0.3 s on a
+30,000-reading series (1.2 s cap) — the floor split is O(n) throughout
+(two-pointer densest window, prefix-max gaps, hoisted max/min), so a
+large series never times out.
 
 ## Files
 
